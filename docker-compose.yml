@@ -8,4 +8,5 @@ services:
       GROUP: "239.10.10.10"     # 终端共同选收的组播地址
       REPORT_INTERVAL: "2"      # 终端续报间隔（秒）
       SUB_TIMEOUT: "6"          # 续报超时（秒），超时撤掉该终端订阅
+      DECISION_CACHE_CAPACITY: "1024"  # 共享判定缓存固定容量（(源,出口) 条目数，LRU）
     restart: unless-stopped

@@ -24,10 +24,12 @@ def build():
     group = os.environ.get("GROUP", "239.10.10.10")
     sub_timeout = float(os.environ.get("SUB_TIMEOUT", "6"))
     report_interval = float(os.environ.get("REPORT_INTERVAL", "2"))
+    cache_capacity = int(os.environ.get("DECISION_CACHE_CAPACITY", "1024"))
     base = os.environ.get("BIND_HOST", "127.0.0.1")
 
     sw = Switch(group=group, sub_timeout=sub_timeout,
-                control_addr=(base, TOPOLOGY["control"]))
+                control_addr=(base, TOPOLOGY["control"]),
+                decision_cache_capacity=cache_capacity)
     for name, port_no in TOPOLOGY["ingress"].items():
         sw.add_ingress(name, (base, port_no))
     for pname, (port_no, terms) in TOPOLOGY["ports"].items():

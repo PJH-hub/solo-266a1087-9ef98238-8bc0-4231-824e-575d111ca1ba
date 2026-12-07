@@ -84,7 +84,11 @@
   </section>
 
   <section>
-    <h2>③ 出口实收（每包按收包时刻的完整订阅状态转发，任一有效订阅接受即转一份）</h2>
+    <h2>③ 出口实收（每包按收包时刻的完整订阅状态转发，任一有效订阅接受即转一份；两接入口共用判定缓存）</h2>
+    <div class="dim" style="margin-bottom:8px">
+      判定缓存按 (源, 出口) 记录转发/拒转结论，两个接入口共用，命中即省去逐终端查表；
+      固定容量 LRU，当前占用 <b id="cacheSize">-</b> / <b id="cacheCap">-</b> 条。
+    </div>
     <div class="ports" id="portCards"></div>
   </section>
 
@@ -203,11 +207,17 @@ function update(st) {
       '<tr><td>' + fmtTs(r.ts) + '</td><td><code>' + r.src + '</code></td>' +
       '<td>#' + r.seq + '</td><td>' + (r.ingress || '-') + '</td></tr>').join('');
     return '<div class="portcard"><h3>出口 ' + pname +
-      ' <span class="dim">实收 ' + p.rx_count + ' / 转发 ' + p.tx_count + '</span></h3>' +
+      ' <span class="dim">实收 ' + p.rx_count + ' / 转发 ' + p.tx_count +
+      ' / 省查表 ' + (p.cache_hits || 0) + ' 包</span></h3>' +
       '<div style="margin-bottom:6px">' + terms + '</div>' +
       '<div class="log"><table><thead><tr><th>时间</th><th>源</th><th>序号</th><th>接入口</th></tr></thead>' +
       '<tbody>' + rows + '</tbody></table></div></div>';
   }).join('');
+
+  if (st.decision_cache) {
+    document.getElementById('cacheSize').textContent = st.decision_cache.size;
+    document.getElementById('cacheCap').textContent = st.decision_cache.capacity;
+  }
 
   document.getElementById('events').innerHTML = st.events.map(e =>
     '<div><span class="dim">' + fmtTs(e.ts) + '</span> ' + e.text + '</div>').join('');

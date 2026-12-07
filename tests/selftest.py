@@ -198,6 +198,150 @@ def main():
                 check("编号包按数量发完（3 包）", sent == 3, f"已发={sent}")
                 r = c.post(f"/api/senders/{sid}/stop")
                 check("API 停止发送器", r.status_code == 200)
+
+        # ---------- 用例7：共享判定缓存（两接入口复用、拒转计数、容量与失效） ----------
+        def feed(sw, src, ingress="A", group=None):
+            sw.handle_data(ingress, {"type": "data", "src": src,
+                                     "group": group or sw.group, "seq": 1})
+
+        def cache_size(sw):
+            with sw.lock:
+                return len(sw._decision_cache)
+
+        def cache_has(sw, src, pname):
+            with sw.lock:
+                return (src, pname) in sw._decision_cache
+
+        def cache_value(sw, src, pname):
+            with sw.lock:
+                return sw._decision_cache.get((src, pname))
+
+        def hits(sw, pname):
+            with sw.lock:
+                return sw.ports[pname]["cache_hits"]
+
+        # 用一个独立转发器：容量 10 便于验证 LRU；超时设大，避免后台清扫干扰
+        sw2 = Switch(sub_timeout=20.0, control_addr=(BASE, 19200),
+                     decision_cache_capacity=10)
+        sw2.add_ingress("A", (BASE, 19211))
+        sw2.add_ingress("B", (BASE, 19212))
+        sw2.add_port("P1", (BASE, 19221), ["T1", "T2"])
+        sw2.add_port("P2", (BASE, 19222), ["T3"])
+        for t, p in [("T1", "P1"), ("T2", "P1"), ("T3", "P2")]:
+            sw2.add_terminal(t, p)
+        sw2.set_filter("T1", "include", ["10.0.0.8"])
+        sw2.set_filter("T2", "exclude", [])
+        sw2.set_filter("T3", "exclude", ["10.0.0.8"])  # P2 拒 .8、收其他
+        for t in ("T1", "T2", "T3"):
+            sw2.handle_report(t)
+        try:
+            # 7.1 首包逐终端查表，结论入缓存（P1 转发 / P2 拒转）
+            feed(sw2, "10.0.0.8", "A")
+            check("缓存：首包查表后按 (源,出口) 缓存两份结论",
+                  cache_size(sw2) == 2 and
+                  cache_value(sw2, "10.0.0.8", "P1") is True and
+                  cache_value(sw2, "10.0.0.8", "P2") is False,
+                  f"size={cache_size(sw2)}")
+            check("缓存：拒转同样占用判定且不计转发",
+                  sw2.ports["P2"]["tx_count"] == 0 and hits(sw2, "P2") == 0)
+
+            # 7.2 接入口 B 同编码源：两个出口都复用 A 建立的判定
+            feed(sw2, "10.0.0.8", "B")
+            check("缓存：接入口 B 同源复用 A 的判定，两口各计一次命中",
+                  hits(sw2, "P1") == 1 and hits(sw2, "P2") == 1,
+                  f"P1命中={hits(sw2,'P1')} P2命中={hits(sw2,'P2')}")
+            check("缓存：命中后转发/拒转结论不变（P1 转 2、P2 转 0）",
+                  sw2.ports["P1"]["tx_count"] == 2 and sw2.ports["P2"]["tx_count"] == 0)
+            feed(sw2, "10.0.0.8", "A")
+            feed(sw2, "10.0.0.8", "B")
+            check("缓存：连续试发逐包复用，拒转命中也累计（P1=3、P2=3）",
+                  hits(sw2, "P1") == 3 and hits(sw2, "P2") == 3)
+
+            # 7.3 固定容量 LRU：直接构造到容量上限，再插一条验证单条淘汰
+            with sw2.lock:
+                sw2._decision_cache.clear()
+                for i in range(10):  # 填满容量 10，顺序即旧→新
+                    sw2._decision_cache[(f"10.1.0.{i}", "P1")] = True
+            feed(sw2, "10.0.0.55", "A")  # 新条目触发淘汰最旧的 10.1.0.0
+            with sw2.lock:
+                lru_keys = list(sw2._decision_cache.keys())
+            check("缓存：超容量后 LRU 淘汰最久未用条目且容量不越界",
+                  cache_size(sw2) == 10 and
+                  ("10.1.0.0", "P1") not in lru_keys and
+                  ("10.1.0.9", "P1") in lru_keys and
+                  ("10.0.0.55", "P1") in lru_keys and
+                  ("10.0.0.55", "P2") in lru_keys,
+                  f"size={cache_size(sw2)} 最旧={lru_keys[0]}")
+
+            # 重新播种一批稳定锚点条目，供 7.4~7.9 验证“其他源/另一出口保留”
+            with sw2.lock:
+                sw2._decision_cache.clear()
+            for anchor in ("10.0.0.8", "10.0.0.7", "10.0.0.6"):
+                feed(sw2, anchor, "A")
+            anchor_size = cache_size(sw2)
+
+            # 7.4 只延长有效期的续报不动缓存
+            sw2.handle_report("T1")
+            sw2.handle_report("T3")
+            check("缓存：已生效终端的续报（仅延长有效期）保留全部判定",
+                  cache_size(sw2) == anchor_size and hits(sw2, "P1") == 3)
+
+            # 7.5 被拒的名单修改不动缓存
+            ok_bad, _ = sw2.set_filter("T1", "include", ["10.0.0.8", "bad-ip"])
+            ok_mode, _ = sw2.set_filter("T1", "bogus", [])
+            check("缓存：被拒的名单修改不落库、判定原样保留",
+                  not ok_bad and not ok_mode and
+                  cache_has(sw2, "10.0.0.8", "P1") and cache_size(sw2) == anchor_size)
+
+            # 7.6 同口只增删地址：仅涉及源失效，本口其他源与另一出口保留
+            sw2.set_filter("T1", "include", ["10.0.0.8", "10.0.0.77"])  # 新增 .77
+            check("缓存：单口名单增删只失效涉及源，其他源判定保留",
+                  not cache_has(sw2, "10.0.0.8", "P1") and   # .8 被涉及 → 重判
+                  cache_has(sw2, "10.0.0.7", "P1") and        # 本口其他源保留
+                  cache_has(sw2, "10.0.0.7", "P2"))           # 另一出口全部保留
+            # 重判后结论与之前一致（T1 白 .8、T2 全收 → P1 仍转发 .8）
+            tx_before = sw2.ports["P1"]["tx_count"]
+            feed(sw2, "10.0.0.8", "A")
+            check("缓存：失效后重判结论正确（P1 仍转发 .8）",
+                  cache_value(sw2, "10.0.0.8", "P1") is True and
+                  sw2.ports["P1"]["tx_count"] == tx_before + 1,
+                  f"tx={sw2.ports['P1']['tx_count']}")
+
+            # 7.7 模式变更：整口失效，另一出口保留
+            sw2.set_filter("T1", "exclude", ["10.0.0.8", "10.0.0.77"])
+            check("缓存：模式变更使该出口整口失效，另一出口判定保留",
+                  not cache_has(sw2, "10.0.0.7", "P1") and
+                  cache_has(sw2, "10.0.0.7", "P2"))
+
+            # 7.8 撤订/订阅生效触发整口失效，之后到达的包按新状态判定
+            with sw2.lock:  # 模拟超时清扫撤订 T3 的失效动作
+                sw2.terminals["T3"]["active"] = False
+                sw2._invalidate_port_decisions("P2")
+            check("缓存：撤订清扫后该出口判定全部失效",
+                  not any(p == "P2" for _, p in sw2._decision_cache))
+            p2_tx_before = sw2.ports["P2"]["tx_count"]
+            feed(sw2, "10.0.0.9", "A")  # T3 已撤 → P2 拒转（缓存为 False）
+            check("缓存：撤订后到达的包按新状态判定，P2 拒转 .9",
+                  cache_value(sw2, "10.0.0.9", "P2") is False and
+                  sw2.ports["P2"]["tx_count"] == p2_tx_before)
+            sw2.handle_report("T3")      # 恢复续报 → 订阅生效，整口重判
+            check("缓存：续报使订阅生效时该出口旧判定被清除",
+                  not cache_has(sw2, "10.0.0.9", "P2"))
+            feed(sw2, "10.0.0.9", "A")   # T3 黑名单不含 .9 → P2 转发
+            check("缓存：订阅生效后按新状态判定，P2 转发 .9",
+                  cache_value(sw2, "10.0.0.9", "P2") is True and
+                  sw2.ports["P2"]["tx_count"] == p2_tx_before + 1)
+
+            # 7.9 清空统计：命中计数归零，缓存判定保留可继续复用
+            sw2.reset()
+            check("缓存：清空统计后命中计数归零、判定保留",
+                  hits(sw2, "P1") == 0 and hits(sw2, "P2") == 0 and
+                  cache_size(sw2) > 0)
+            feed(sw2, "10.0.0.9", "B")
+            check("缓存：清空后复用既有判定仍计命中",
+                  hits(sw2, "P1") == 1 and hits(sw2, "P2") == 1)
+        finally:
+            sw2.stop()
     finally:
         agents.stop()
         sw.stop()
